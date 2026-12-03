@@ -38,6 +38,22 @@ namespace WarButBetterBackend
         private readonly string?[] _playerNames = new string?[MaxPlayers];
         private readonly List<ClientSession> _spectators = [];
 
+        /// <summary>
+        /// One shared AR object per player slot, in the local frame of the match's
+        /// ARCore cloud anchor (metres); yaw in radians about the anchor's Y axis.
+        /// </summary>
+        private readonly SharedObject?[] _objects = new SharedObject?[MaxPlayers];
+        private sealed record SharedObject(double X, double Y, double Z, double Yaw);
+
+        /// <summary>Largest distance (metres) from the shared origin an object may be placed.</summary>
+        public const double MaxObjectDistance = 50;
+
+        /// <summary>ARCore cloud anchor every player resolves; object positions are relative to it.</summary>
+        private string? _cloudAnchorId;
+
+        /// <summary>Longest cloud anchor id accepted (ARCore ids are well under this).</summary>
+        public const int MaxCloudAnchorIdLength = 256;
+
         public int ConnectedPlayerCount
         {
             get
@@ -150,6 +166,21 @@ namespace WarButBetterBackend
                     await SendToPlayer(client, BuildLobbyMessage());
                     break;
 
+                case "placeObject":
+                    await PlaceObject(client, root);
+                    break;
+
+                case "setCloudAnchor":
+                    if (root.TryGetProperty("id", out JsonElement idElement) && idElement.ValueKind == JsonValueKind.String)
+                    {
+                        await SetCloudAnchor(client, idElement.GetString());
+                    }
+                    break;
+
+                case "getObjects":
+                    await SendToPlayer(client, BuildObjectsMessage());
+                    break;
+
                 // TODO: game messages
             }
         }
@@ -177,8 +208,89 @@ namespace WarButBetterBackend
             return BroadcastLobby();
         }
 
+        private static bool TryGetFinite(JsonElement root, string name, out double value)
+        {
+            value = 0;
+            return root.TryGetProperty(name, out JsonElement element)
+                   && element.ValueKind == JsonValueKind.Number
+                   && element.TryGetDouble(out value)
+                   && double.IsFinite(value);
+        }
+
+        /// <summary>Stores the sender's object position and relays it to everyone (sender included).</summary>
+        private Task PlaceObject(ClientSession client, JsonElement root)
+        {
+            if (!TryGetFinite(root, "x", out double x)
+                || !TryGetFinite(root, "y", out double y)
+                || !TryGetFinite(root, "z", out double z))
+            {
+                return Task.CompletedTask;
+            }
+
+            if (!TryGetFinite(root, "yaw", out double yaw))
+            {
+                yaw = 0;
+            }
+
+            if (Math.Abs(x) > MaxObjectDistance || Math.Abs(y) > MaxObjectDistance || Math.Abs(z) > MaxObjectDistance)
+            {
+                return Task.CompletedTask;
+            }
+
+            int index;
+            lock (this)
+            {
+                index = Array.IndexOf(_Players, client);
+                if (index < 0) return Task.CompletedTask; // spectators can't place objects
+                if (_cloudAnchorId is null) return Task.CompletedTask; // nothing to be relative to yet
+                _objects[index] = new SharedObject(x, y, z, yaw);
+            }
+
+            return Broadcast(new { type = "objectPlaced", player = index, x, y, z, yaw });
+        }
+
+        /// <summary>
+        /// Replaces the match's cloud anchor. Objects were relative to the old anchor,
+        /// so they are cleared; everyone resolves the new one.
+        /// </summary>
+        private Task SetCloudAnchor(ClientSession client, string? id)
+        {
+            id = id?.Trim();
+            if (string.IsNullOrEmpty(id) || id.Length > MaxCloudAnchorIdLength)
+            {
+                return Task.CompletedTask;
+            }
+
+            lock (this)
+            {
+                if (Array.IndexOf(_Players, client) < 0) return Task.CompletedTask; // spectators can't host
+                _cloudAnchorId = id;
+                Array.Clear(_objects);
+            }
+
+            return Broadcast(new { type = "cloudAnchor", id });
+        }
+
+        private object BuildObjectsMessage()
+        {
+            lock (this)
+            {
+                return new
+                {
+                    type = "objects",
+                    cloudAnchorId = _cloudAnchorId,
+                    objects = _objects
+                        .Select((o, index) => (o, index))
+                        .Where(e => e.o is not null)
+                        .Select(e => new { player = e.index, x = e.o!.X, y = e.o.Y, z = e.o.Z, yaw = e.o.Yaw })
+                        .ToArray(),
+                };
+            }
+        }
+
         public void RemoveClient(ClientSession clientSession)
         {
+            int removedObjectPlayer = -1;
             lock (this)
             {
                 int playerIndex = Array.IndexOf(_Players, clientSession);
@@ -186,6 +298,11 @@ namespace WarButBetterBackend
                 {
                     _Players[playerIndex] = null;
                     _playerNames[playerIndex] = null;
+                    if (_objects[playerIndex] is not null)
+                    {
+                        _objects[playerIndex] = null;
+                        removedObjectPlayer = playerIndex;
+                    }
                 }
                 else if (!_spectators.Remove(clientSession))
                 {
@@ -201,6 +318,10 @@ namespace WarButBetterBackend
                 }
             }
 
+            if (removedObjectPlayer >= 0)
+            {
+                _ = Broadcast(new { type = "objectRemoved", player = removedObjectPlayer });
+            }
             _ = BroadcastLobby();
         }
 
