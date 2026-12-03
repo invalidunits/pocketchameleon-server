@@ -26,6 +26,7 @@ namespace WarButBetterBackend
         public const int MaxNameLength = 24;
 
         public volatile int Turn = 0;
+        /// <summary>RunningGame while a round is hiding or searching (see Round.cs).</summary>
         public MatchState State { get; private set; }
         public Task? Game { get; private set; }
         public DateTimeOffset CreatedAt { get; } = DateTimeOffset.UtcNow;
@@ -178,7 +179,26 @@ namespace WarButBetterBackend
                     break;
 
                 case "getObjects":
-                    await SendToPlayer(client, BuildObjectsMessage());
+                    await SendToPlayer(client, BuildObjectsMessage(client));
+                    break;
+
+                case "getRound":
+                    await SendToPlayer(client, BuildRoundMessage());
+                    break;
+
+                case "synced":
+                    await MarkSynced(client,
+                        root.TryGetProperty("anchorId", out JsonElement syncedId) && syncedId.ValueKind == JsonValueKind.String
+                            ? syncedId.GetString()
+                            : null);
+                    break;
+
+                case "doneHiding":
+                    await MarkDoneHiding(client);
+                    break;
+
+                case "newRound":
+                    await NewRound(client);
                     break;
 
                 // TODO: game messages
@@ -217,7 +237,11 @@ namespace WarButBetterBackend
                    && double.IsFinite(value);
         }
 
-        /// <summary>Stores the sender's object position and relays it to everyone (sender included).</summary>
+        /// <summary>
+        /// Stores the sender's object position. Objects can only be placed while
+        /// hiding, so it is echoed to the sender alone; everyone sees it once
+        /// searching starts.
+        /// </summary>
         private Task PlaceObject(ClientSession client, JsonElement root)
         {
             if (!TryGetFinite(root, "x", out double x)
@@ -243,45 +267,51 @@ namespace WarButBetterBackend
                 index = Array.IndexOf(_Players, client);
                 if (index < 0) return Task.CompletedTask; // spectators can't place objects
                 if (_cloudAnchorId is null) return Task.CompletedTask; // nothing to be relative to yet
+                if (!CanPlaceObjectLocked(index)) return Task.CompletedTask;
                 _objects[index] = new SharedObject(x, y, z, yaw);
             }
 
-            return Broadcast(new { type = "objectPlaced", player = index, x, y, z, yaw });
+            return SendToPlayer(client, new { type = "objectPlaced", player = index, x, y, z, yaw });
         }
 
         /// <summary>
         /// Replaces the match's cloud anchor. Objects were relative to the old anchor,
         /// so they are cleared; everyone resolves the new one.
         /// </summary>
-        private Task SetCloudAnchor(ClientSession client, string? id)
+        private async Task SetCloudAnchor(ClientSession client, string? id)
         {
             id = id?.Trim();
             if (string.IsNullOrEmpty(id) || id.Length > MaxCloudAnchorIdLength)
             {
-                return Task.CompletedTask;
+                return;
             }
 
             lock (this)
             {
-                if (Array.IndexOf(_Players, client) < 0) return Task.CompletedTask; // spectators can't host
+                if (Array.IndexOf(_Players, client) < 0) return; // spectators can't host
+                if (!CanChangeAnchorLocked) return; // not mid-round
                 _cloudAnchorId = id;
-                Array.Clear(_objects);
+                OnAnchorChangedLocked(); // clears objects; everyone must sync again
             }
 
-            return Broadcast(new { type = "cloudAnchor", id });
+            await Broadcast(new { type = "cloudAnchor", id });
+            await BroadcastRound();
         }
 
-        private object BuildObjectsMessage()
+        /// <summary>The objects <paramref name="viewer"/> may see right now.</summary>
+        private object BuildObjectsMessage(ClientSession viewer)
         {
             lock (this)
             {
+                int viewerIndex = Array.IndexOf(_Players, viewer);
+                bool onlyOwn = HidesOthersObjectsLocked;
                 return new
                 {
                     type = "objects",
                     cloudAnchorId = _cloudAnchorId,
                     objects = _objects
                         .Select((o, index) => (o, index))
-                        .Where(e => e.o is not null)
+                        .Where(e => e.o is not null && (!onlyOwn || e.index == viewerIndex))
                         .Select(e => new { player = e.index, x = e.o!.X, y = e.o.Y, z = e.o.Z, yaw = e.o.Yaw })
                         .ToArray(),
                 };
@@ -291,6 +321,7 @@ namespace WarButBetterBackend
         public void RemoveClient(ClientSession clientSession)
         {
             int removedObjectPlayer = -1;
+            int removedPlayer = -1;
             lock (this)
             {
                 int playerIndex = Array.IndexOf(_Players, clientSession);
@@ -298,6 +329,7 @@ namespace WarButBetterBackend
                 {
                     _Players[playerIndex] = null;
                     _playerNames[playerIndex] = null;
+                    removedPlayer = playerIndex;
                     if (_objects[playerIndex] is not null)
                     {
                         _objects[playerIndex] = null;
@@ -321,6 +353,10 @@ namespace WarButBetterBackend
             if (removedObjectPlayer >= 0)
             {
                 _ = Broadcast(new { type = "objectRemoved", player = removedObjectPlayer });
+            }
+            if (removedPlayer >= 0)
+            {
+                _ = OnPlayerLeft(removedPlayer);
             }
             _ = BroadcastLobby();
         }
