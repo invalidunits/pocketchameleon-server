@@ -1,0 +1,269 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace WarButBetterBackend
+{
+
+    public partial class Match
+    {
+        public enum MatchState
+        {
+            WaitingForPlayers,
+            Ready,
+            RunningGame
+        };
+
+        /// <summary>Player slots per match. Keep in sync with Constants.maxPlayers in the Flutter app.</summary>
+        public const int MaxPlayers = 4;
+
+        /// <summary>Longest player name accepted. Keep in sync with Constants.maxPlayerNameLength.</summary>
+        public const int MaxNameLength = 24;
+
+        public volatile int Turn = 0;
+        public MatchState State { get; private set; }
+        public Task? Game { get; private set; }
+        public DateTimeOffset CreatedAt { get; } = DateTimeOffset.UtcNow;
+        public Guid Id { get; private set;}
+
+        /// <summary>When the match last had nobody connected (players or spectators). Null while occupied.</summary>
+        public DateTimeOffset? EmptySince { get; private set; } = DateTimeOffset.UtcNow;
+
+        public ClientSession?[] _Players = new ClientSession?[MaxPlayers];
+        private readonly string?[] _playerNames = new string?[MaxPlayers];
+        private readonly List<ClientSession> _spectators = [];
+
+        public int ConnectedPlayerCount
+        {
+            get
+            {
+                lock (this) return _Players.Count(x => x != null);
+            }
+        }
+
+        public int SpectatorCount
+        {
+            get
+            {
+                lock (this) return _spectators.Count;
+            }
+        }
+
+        public bool CanJoinAsPlayer
+        {
+            get
+            {
+                lock (this) return State == MatchState.WaitingForPlayers && _Players.Any(x => x is null);
+            }
+        }
+
+        public Match(Guid Id)
+        {
+            this.Id = Id;
+            State = MatchState.WaitingForPlayers;
+            cancellationSource = new CancellationTokenSource();
+        }
+
+        /// <summary>
+        /// Adds a client as a player (returns its slot index) or as a spectator (returns null).
+        /// Throws <see cref="InvalidOperationException"/> if a player slot was requested but none is free.
+        /// </summary>
+        public int? AddClient(ClientSession clientSession, bool asPlayer = true)
+        {
+            int? playerIndex = null;
+            lock (this)
+            {
+                if (_Players.Contains(clientSession) || _spectators.Contains(clientSession))
+                {
+                    throw new InvalidOperationException("Client is already in this match.");
+                }
+
+                if (asPlayer)
+                {
+                    if (State != MatchState.WaitingForPlayers)
+                    {
+                        throw new InvalidOperationException("Match has already started.");
+                    }
+
+                    int index = Array.FindIndex(_Players, player => player is null);
+                    if (index < 0)
+                    {
+                        throw new InvalidOperationException("Match is full.");
+                    }
+
+                    _Players[index] = clientSession;
+                    _playerNames[index] = $"Player {index + 1}";
+                    playerIndex = index;
+                }
+                else
+                {
+                    _spectators.Add(clientSession);
+                }
+
+                EmptySince = null;
+                clientSession.RecieveData += RecieveData;
+                clientSession.Closed += RemoveClient;
+            }
+
+            return playerIndex;
+        }
+
+        public async Task RecieveData(ClientSession client, ReadOnlyMemory<byte> data, WebSocketReceiveResult result)
+        {
+            if (result.MessageType != WebSocketMessageType.Text || result.Count <= 0)
+            {
+                return;
+            }
+
+            JsonElement root;
+            try
+            {
+                root = JsonSerializer.Deserialize<JsonElement>(data.Span[..result.Count]);
+            }
+            catch (JsonException)
+            {
+                return;
+            }
+
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("type", out JsonElement typeElement)
+                || typeElement.ValueKind != JsonValueKind.String)
+            {
+                return;
+            }
+
+            switch (typeElement.GetString())
+            {
+                case "setName":
+                    if (root.TryGetProperty("name", out JsonElement nameElement) && nameElement.ValueKind == JsonValueKind.String)
+                    {
+                        await SetPlayerName(client, nameElement.GetString());
+                    }
+                    break;
+
+                case "getLobby":
+                    await SendToPlayer(client, BuildLobbyMessage());
+                    break;
+
+                // TODO: game messages
+            }
+        }
+
+        private Task SetPlayerName(ClientSession client, string? name)
+        {
+            name = name?.Trim();
+            if (string.IsNullOrEmpty(name))
+            {
+                return Task.CompletedTask;
+            }
+
+            if (name.Length > MaxNameLength)
+            {
+                name = name[..MaxNameLength];
+            }
+
+            lock (this)
+            {
+                int index = Array.IndexOf(_Players, client);
+                if (index < 0) return Task.CompletedTask; // spectators don't have names
+                _playerNames[index] = name;
+            }
+
+            return BroadcastLobby();
+        }
+
+        public void RemoveClient(ClientSession clientSession)
+        {
+            lock (this)
+            {
+                int playerIndex = Array.IndexOf(_Players, clientSession);
+                if (playerIndex >= 0)
+                {
+                    _Players[playerIndex] = null;
+                    _playerNames[playerIndex] = null;
+                }
+                else if (!_spectators.Remove(clientSession))
+                {
+                    return;
+                }
+
+                clientSession.RecieveData -= RecieveData;
+                clientSession.Closed -= RemoveClient;
+
+                if (_Players.All(p => p is null) && _spectators.Count == 0)
+                {
+                    EmptySince = DateTimeOffset.UtcNow;
+                }
+            }
+
+            _ = BroadcastLobby();
+        }
+
+        /// <summary>Snapshot of the players in each occupied slot.</summary>
+        public object[] GetPlayers()
+        {
+            lock (this)
+            {
+                return _Players
+                    .Select((player, index) => (player, index))
+                    .Where(x => x.player is not null)
+                    .Select(x => (object)new { index = x.index, name = _playerNames[x.index] })
+                    .ToArray();
+            }
+        }
+
+        private object BuildLobbyMessage()
+        {
+            lock (this)
+            {
+                return new
+                {
+                    type = "lobby",
+                    matchId = Id,
+                    state = State.ToString(),
+                    connectedPlayers = _Players.Count(p => p is not null),
+                    spectators = _spectators.Count,
+                    maxPlayers = MaxPlayers,
+                    players = GetPlayers(),
+                };
+            }
+        }
+
+        /// <summary>Sends the current lobby (player list, state) to everyone in the match.</summary>
+        public Task BroadcastLobby() => Broadcast(BuildLobbyMessage());
+
+        private Task Broadcast(object payload)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload));
+            ClientSession[] recipients;
+            lock (this)
+            {
+                recipients = _Players
+                    .Where(c => c is not null)
+                    .Select(c => c!)
+                    .Concat(_spectators)
+                    .ToArray();
+            }
+
+            return Task.WhenAll(recipients.Select(c => c.SendAsync(bytes, cancellationSource.Token)));
+        }
+
+        private Task SendToPlayer(ClientSession? player, object payload)
+        {
+            if (player is null)
+            {
+                return Task.CompletedTask;
+            }
+
+            byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload));
+            return player.SendAsync(bytes, cancellationSource.Token);
+        }
+
+        private readonly CancellationTokenSource cancellationSource;
+    }
+}
