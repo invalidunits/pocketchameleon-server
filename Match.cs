@@ -195,6 +195,10 @@ namespace WarButBetterBackend
                             : null);
                     break;
 
+                case "cancelSpot":
+                    await CancelSpot(client);
+                    break;
+
                 case "doneHiding":
                     await MarkDoneHiding(client);
                     break;
