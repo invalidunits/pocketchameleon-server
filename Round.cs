@@ -12,10 +12,16 @@ namespace WarButBetterBackend
     /// Messages (client → server):
     ///   {"type":"synced","anchorId"}  this device has the match's current cloud anchor
     ///   {"type":"doneHiding"}         lock my object; needs one placed during hiding
+    ///   {"type":"find","player"}      while searching: I found this player's object
     ///   {"type":"newRound"}           after Finished: clear objects and hide again
     ///   {"type":"getRound"}
     /// Server → client:
-    ///   {"type":"round","phase","remainingMs","durationMs","synced":[...],"doneHiding":[...],"minPlayers"}
+    ///   {"type":"round","phase","remainingMs","durationMs","synced":[...],"doneHiding":[...],
+    ///    "found":[{"seeker","players":[...]}],"winner","minPlayers"}
+    ///   {"type":"playerFound","seeker","player"}
+    ///
+    /// The round ends as soon as one player has found every other player who hid
+    /// (that player is the winner), or when searching time runs out (no winner).
     /// </summary>
     public partial class Match
     {
@@ -45,6 +51,12 @@ namespace WarButBetterBackend
 
         /// <summary>Players who finished hiding this round.</summary>
         private readonly bool[] _doneHiding = new bool[MaxPlayers];
+
+        /// <summary>[seeker, hider]: the seeker found the hider's object this round.</summary>
+        private readonly bool[,] _found = new bool[MaxPlayers, MaxPlayers];
+
+        /// <summary>Who found everyone this round; null until then (or if time ran out).</summary>
+        private int? _winner;
 
         /// <summary>The anchor may only be replaced between rounds (it clears every object).</summary>
         private bool CanChangeAnchorLocked => _roundPhase is RoundPhase.Setup or RoundPhase.Finished;
@@ -90,6 +102,52 @@ namespace WarButBetterBackend
             return searching ? BroadcastRoundAndObjects() : BroadcastRound();
         }
 
+        private Task FindPlayer(ClientSession client, int target)
+        {
+            int seeker;
+            lock (this)
+            {
+                seeker = Array.IndexOf(_Players, client);
+                if (seeker < 0 || _roundPhase != RoundPhase.Searching) return Task.CompletedTask;
+                if (target < 0 || target >= MaxPlayers || target == seeker) return Task.CompletedTask;
+                if (_Players[target] is null || _objects[target] is null) return Task.CompletedTask;
+                if (_found[seeker, target]) return Task.CompletedTask;
+
+                _found[seeker, target] = true;
+                if (HasFoundEveryoneLocked(seeker)) FinishLocked(seeker); // ends instantly
+            }
+
+            return BroadcastFound(seeker, target);
+        }
+
+        private async Task BroadcastFound(int seeker, int target)
+        {
+            await Broadcast(new { type = "playerFound", seeker, player = target });
+            await BroadcastRound();
+        }
+
+        /// <summary>True when the seeker has found every other player who hid something.</summary>
+        private bool HasFoundEveryoneLocked(int seeker)
+        {
+            bool anyTarget = false;
+            for (int i = 0; i < MaxPlayers; i++)
+            {
+                if (i == seeker || _Players[i] is null || _objects[i] is null) continue;
+                if (!_found[seeker, i]) return false;
+                anyTarget = true;
+            }
+            return anyTarget;
+        }
+
+        /// <summary>Ends the round right away (a winner, or null when time ran out).</summary>
+        private void FinishLocked(int? winner)
+        {
+            _phaseGeneration++; // stops the searching timer
+            _roundPhase = RoundPhase.Finished;
+            _winner = winner;
+            State = MatchState.WaitingForPlayers;
+        }
+
         private Task NewRound(ClientSession client)
         {
             lock (this)
@@ -116,6 +174,11 @@ namespace WarButBetterBackend
             {
                 _synced[index] = false;
                 _doneHiding[index] = false;
+                for (int i = 0; i < MaxPlayers; i++)
+                {
+                    _found[index, i] = false;
+                    _found[i, index] = false;
+                }
 
                 if (_Players.All(p => p is null))
                 {
@@ -131,6 +194,19 @@ namespace WarButBetterBackend
                     StartPhaseLocked(RoundPhase.Searching, SearchingTime);
                     phaseChanged = true;
                 }
+                else if (_roundPhase == RoundPhase.Searching)
+                {
+                    // The last player someone still had to find left.
+                    for (int seeker = 0; seeker < MaxPlayers; seeker++)
+                    {
+                        if (_Players[seeker] is not null && HasFoundEveryoneLocked(seeker))
+                        {
+                            FinishLocked(seeker);
+                            phaseChanged = true;
+                            break;
+                        }
+                    }
+                }
             }
 
             return phaseChanged ? BroadcastRoundAndObjects() : BroadcastRound();
@@ -143,6 +219,8 @@ namespace WarButBetterBackend
             State = MatchState.WaitingForPlayers;
             Array.Clear(_doneHiding);
             Array.Clear(_objects);
+            Array.Clear(_found);
+            _winner = null;
             if (!keepSynced) Array.Clear(_synced);
         }
 
@@ -154,6 +232,8 @@ namespace WarButBetterBackend
 
             Array.Clear(_doneHiding);
             Array.Clear(_objects);
+            Array.Clear(_found);
+            _winner = null;
             StartPhaseLocked(RoundPhase.Hiding, HidingTime);
             return true;
         }
@@ -207,9 +287,7 @@ namespace WarButBetterBackend
                         StartPhaseLocked(RoundPhase.Searching, SearchingTime);
                         break;
                     case RoundPhase.Searching:
-                        _phaseGeneration++;
-                        _roundPhase = RoundPhase.Finished;
-                        State = MatchState.WaitingForPlayers;
+                        FinishLocked(winner: null); // time's up
                         break;
                     default:
                         return Task.CompletedTask;
@@ -233,6 +311,15 @@ namespace WarButBetterBackend
                     durationMs = timed ? (long)_phaseDuration.TotalMilliseconds : 0,
                     synced = Enumerable.Range(0, MaxPlayers).Where(i => _Players[i] is not null && _synced[i]).ToArray(),
                     doneHiding = Enumerable.Range(0, MaxPlayers).Where(i => _Players[i] is not null && _doneHiding[i]).ToArray(),
+                    found = Enumerable.Range(0, MaxPlayers)
+                        .Where(seeker => _Players[seeker] is not null)
+                        .Select(seeker => new
+                        {
+                            seeker,
+                            players = Enumerable.Range(0, MaxPlayers).Where(i => _found[seeker, i]).ToArray(),
+                        })
+                        .ToArray(),
+                    winner = _winner,
                     minPlayers = MinPlayersToStart,
                 };
             }

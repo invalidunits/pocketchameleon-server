@@ -198,6 +198,15 @@ namespace WarButBetterBackend
                     await MarkDoneHiding(client);
                     break;
 
+                case "find":
+                    if (root.TryGetProperty("player", out JsonElement targetElement)
+                        && targetElement.ValueKind == JsonValueKind.Number
+                        && targetElement.TryGetInt32(out int target))
+                    {
+                        await FindPlayer(client, target);
+                    }
+                    break;
+
                 case "newRound":
                     await NewRound(client);
                     break;
