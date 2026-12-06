@@ -118,6 +118,7 @@ namespace WarButBetterBackend
                     _Players[index] = clientSession;
                     _playerNames[index] = $"Player {index + 1}";
                     playerIndex = index;
+                    OnPlayerJoinedLocked(index);
                 }
                 else
                 {
@@ -212,8 +213,15 @@ namespace WarButBetterBackend
                     }
                     break;
 
-                case "newRound":
-                    await NewRound(client);
+                case "startGame":
+                    await StartGame(client);
+                    break;
+
+                case "screen":
+                    await SetScreen(client,
+                        root.TryGetProperty("screen", out JsonElement screenElement) && screenElement.ValueKind == JsonValueKind.String
+                            ? screenElement.GetString()
+                            : null);
                     break;
 
                 // TODO: game messages
@@ -417,7 +425,7 @@ namespace WarButBetterBackend
         }
 
         /// <summary>Sends the current lobby (player list, state) to everyone in the match.</summary>
-        public Task BroadcastLobby() => Broadcast(BuildLobbyMessage());
+        public Task BroadcastLobby() => Task.WhenAll(Broadcast(BuildLobbyMessage()), BroadcastRound());
 
         private Task Broadcast(object payload)
         {

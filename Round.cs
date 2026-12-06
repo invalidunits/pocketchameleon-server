@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -7,19 +8,28 @@ namespace WarButBetterBackend
 {
     /// <summary>
     /// Hide-and-seek round on top of the shared AR scene:
-    /// Setup (players resolve the shared anchor) → Hiding → Searching → Finished.
+    /// Lobby → Setup (players resolve the shared anchor) → Hiding → Searching →
+    /// Finished → Lobby (once every player is back at the lobby screen).
+    ///
+    /// A game only starts from the lobby, when every player is at the lobby
+    /// screen ("startGame"). Clients say when they open and close the AR screen
+    /// ("screen"); anyone not in it counts as at the lobby.
     ///
     /// Messages (client → server):
+    ///   {"type":"startGame"}          from the lobby: start a game (everyone must be there)
+    ///   {"type":"screen","screen"}    "game" when the AR screen opens, "lobby" when it closes
     ///   {"type":"synced","anchorId"}  this device has the match's current cloud anchor
     ///   {"type":"placeObject",...}    while hiding: pick (or move) my spot (see Match.cs)
     ///   {"type":"cancelSpot"}         while hiding, before locking in: drop my spot
     ///   {"type":"doneHiding"}         lock in my spot; needs one picked
     ///   {"type":"find","player"}      while searching: I found this player's object
-    ///   {"type":"newRound"}           after Finished: clear objects and hide again
     ///   {"type":"getRound"}
     /// Server → client:
-    ///   {"type":"round","phase","remainingMs","durationMs","synced":[...],"doneHiding":[...],
-    ///    "spectating":[...],"found":[{"seeker","players":[...]}],"winner","endReason","minPlayers"}
+    ///   {"type":"round","phase","roundNumber","remainingMs","durationMs","synced":[...],
+    ///    "doneHiding":[...],"spectating":[...],"atLobby":[...],"found":[{"seeker","players":[...]}],
+    ///    "winner","endReason","results":[{"player","name","found","reward","winner","spectated"}],
+    ///    "minPlayers"}
+    ///   {"type":"gameStarted","roundNumber"}  everyone should open the AR screen
     ///   {"type":"playerFound","seeker","player"}
     ///   {"type":"objectRemoved","player"}  (to the sender, after cancelSpot)
     ///
@@ -30,12 +40,15 @@ namespace WarButBetterBackend
     /// The round ends as soon as one player has found every other player who hid
     /// (that player is the winner, endReason "found"), when searching time runs
     /// out ("time"), or when fewer than two players are left hiding
-    /// ("notEnoughHiders").
+    /// ("notEnoughHiders"). Each player then earns <see cref="RewardPerFind"/>
+    /// Jimmies per player they found, plus <see cref="WinnerBonus"/> for finding
+    /// everyone; "results" is the leaderboard, best first.
     /// </summary>
     public partial class Match
     {
         public enum RoundPhase
         {
+            Lobby,
             Setup,
             Hiding,
             Searching,
@@ -45,10 +58,27 @@ namespace WarButBetterBackend
         public static readonly TimeSpan HidingTime = TimeSpan.FromMinutes(1);
         public static readonly TimeSpan SearchingTime = TimeSpan.FromMinutes(1);
 
-        /// <summary>Players needed before hiding starts automatically.</summary>
+        /// <summary>Players needed to start a game.</summary>
         public const int MinPlayersToStart = 2;
 
-        private RoundPhase _roundPhase = RoundPhase.Setup;
+        /// <summary>Jimmies (the in-game currency) earned for each player found.</summary>
+        public const int RewardPerFind = 25;
+
+        /// <summary>Extra Jimmies for the player who found everyone.</summary>
+        public const int WinnerBonus = 50;
+
+        private RoundPhase _roundPhase = RoundPhase.Lobby;
+
+        /// <summary>Counts rounds in this match, so clients credit each reward once.</summary>
+        private int _roundNumber;
+
+        /// <summary>Players at the lobby screen (not in the AR screen).</summary>
+        private readonly bool[] _atLobby = new bool[MaxPlayers];
+
+        /// <summary>The last finished round's leaderboard, best first, until the next game starts.</summary>
+        private RoundResult[] _results = [];
+
+        private sealed record RoundResult(int Player, string Name, int Found, int Reward, bool Winner, bool Spectated);
         private DateTimeOffset _phaseEndsAt;
         private TimeSpan _phaseDuration;
 
@@ -79,13 +109,13 @@ namespace WarButBetterBackend
         private int HiderCountLocked() => Enumerable.Range(0, MaxPlayers).Count(IsHiderLocked);
 
         /// <summary>The anchor may only be replaced between rounds (it clears every object).</summary>
-        private bool CanChangeAnchorLocked => _roundPhase is RoundPhase.Setup or RoundPhase.Finished;
+        private bool CanChangeAnchorLocked => _roundPhase == RoundPhase.Setup;
 
         private bool CanPlaceObjectLocked(int player) =>
             _roundPhase == RoundPhase.Hiding && !_doneHiding[player];
 
         /// <summary>During hiding a player may only see their own object.</summary>
-        private bool HidesOthersObjectsLocked => _roundPhase is RoundPhase.Setup or RoundPhase.Hiding;
+        private bool HidesOthersObjectsLocked => _roundPhase is RoundPhase.Lobby or RoundPhase.Setup or RoundPhase.Hiding;
 
         private Task MarkSynced(ClientSession client, string? anchorId)
         {
@@ -205,24 +235,87 @@ namespace WarButBetterBackend
             _winner = winner;
             _endReason = reason;
             State = MatchState.WaitingForPlayers;
+            _results = BuildResultsLocked(winner);
+            if (AllPlayersLocked(_atLobby)) ReturnToLobbyLocked(); // nobody is watching
         }
 
-        private Task NewRound(ClientSession client)
+        /// <summary>Leaderboard for the round that just ended: most found first, winner on top.</summary>
+        private RoundResult[] BuildResultsLocked(int? winner)
         {
+            var results = new List<RoundResult>();
+            for (int player = 0; player < MaxPlayers; player++)
+            {
+                if (_Players[player] is null) continue;
+                bool spectated = _objects[player] is null;
+                int found = Enumerable.Range(0, MaxPlayers).Count(i => _found[player, i]);
+                bool won = winner == player;
+                int reward = found * RewardPerFind + (won ? WinnerBonus : 0);
+                results.Add(new RoundResult(player, _playerNames[player] ?? $"Player {player + 1}", found, reward, won, spectated));
+            }
+            return results
+                .OrderByDescending(r => r.Winner)
+                .ThenByDescending(r => r.Found)
+                .ThenBy(r => r.Spectated)
+                .ThenBy(r => r.Player)
+                .ToArray();
+        }
+
+        /// <summary>From the lobby, when every player is at the lobby screen: starts a game.</summary>
+        private async Task StartGame(ClientSession client)
+        {
+            int nextRound;
             lock (this)
             {
-                if (Array.IndexOf(_Players, client) < 0 || _roundPhase != RoundPhase.Finished) return Task.CompletedTask;
-                ResetRoundLocked(keepSynced: true);
-                TryStartHidingLocked();
+                if (Array.IndexOf(_Players, client) < 0 || _roundPhase != RoundPhase.Lobby) return;
+                if (_Players.Count(p => p is not null) < MinPlayersToStart) return;
+                if (!AllPlayersLocked(_atLobby)) return;
+
+                _phaseGeneration++;
+                ClearRoundLocked();
+                Array.Clear(_synced); // everyone resolves the anchor again in the AR screen
+                _roundPhase = RoundPhase.Setup;
+                State = MatchState.RunningGame;
+                nextRound = _roundNumber + 1;
             }
 
-            return BroadcastRoundAndObjects();
+            await Broadcast(new { type = "gameStarted", roundNumber = nextRound });
+            await BroadcastRoundAndObjects();
         }
 
-        /// <summary>Called when the cloud anchor changes: nobody has the new one yet.</summary>
+        /// <summary>The AR screen opened ("game") or closed ("lobby").</summary>
+        private Task SetScreen(ClientSession client, string? screen)
+        {
+            bool atLobby = screen == "lobby";
+            if (!atLobby && screen != "game") return Task.CompletedTask;
+
+            lock (this)
+            {
+                int index = Array.IndexOf(_Players, client);
+                if (index < 0 || _atLobby[index] == atLobby) return Task.CompletedTask;
+                _atLobby[index] = atLobby;
+
+                // Back out before hiding starts: resolve the anchor again on return.
+                if (atLobby && _roundPhase == RoundPhase.Setup) _synced[index] = false;
+
+                if (_roundPhase == RoundPhase.Finished && AllPlayersLocked(_atLobby)) ReturnToLobbyLocked();
+            }
+
+            return BroadcastRound();
+        }
+
+        /// <summary>Called when a player takes a slot (they start at the lobby screen).</summary>
+        private void OnPlayerJoinedLocked(int index)
+        {
+            _atLobby[index] = true;
+            _synced[index] = false;
+            _doneHiding[index] = false;
+        }
+
+        /// <summary>Called when the cloud anchor changes (only in Setup): nobody has the new one yet.</summary>
         private void OnAnchorChangedLocked()
         {
-            ResetRoundLocked(keepSynced: false);
+            Array.Clear(_synced);
+            Array.Clear(_objects);
         }
 
         /// <summary>Called after a player slot was emptied.</summary>
@@ -233,6 +326,7 @@ namespace WarButBetterBackend
             {
                 _synced[index] = false;
                 _doneHiding[index] = false;
+                _atLobby[index] = false;
                 for (int i = 0; i < MaxPlayers; i++)
                 {
                     _found[index, i] = false;
@@ -241,11 +335,23 @@ namespace WarButBetterBackend
 
                 if (_Players.All(p => p is null))
                 {
-                    ResetRoundLocked(keepSynced: false);
+                    ReturnToLobbyLocked();
                 }
                 else if (_roundPhase == RoundPhase.Setup)
                 {
-                    phaseChanged = TryStartHidingLocked();
+                    if (_Players.Count(p => p is not null) < MinPlayersToStart)
+                    {
+                        ReturnToLobbyLocked(); // can't play alone: the game is called off
+                        phaseChanged = true;
+                    }
+                    else
+                    {
+                        phaseChanged = TryStartHidingLocked();
+                    }
+                }
+                else if (_roundPhase == RoundPhase.Finished && AllPlayersLocked(_atLobby))
+                {
+                    ReturnToLobbyLocked();
                 }
                 else if (_roundPhase == RoundPhase.Hiding && AllPlayersLocked(_doneHiding))
                 {
@@ -280,17 +386,30 @@ namespace WarButBetterBackend
             return phaseChanged ? BroadcastRoundAndObjects() : BroadcastRound();
         }
 
-        private void ResetRoundLocked(bool keepSynced)
+        /// <summary>
+        /// No game running; the next one starts with "startGame". The last
+        /// results (and who won) stay until then, so the leaderboard and rewards
+        /// still reach players who were already back at the lobby.
+        /// </summary>
+        private void ReturnToLobbyLocked()
         {
             _phaseGeneration++;
-            _roundPhase = RoundPhase.Setup;
+            _roundPhase = RoundPhase.Lobby;
             State = MatchState.WaitingForPlayers;
+            Array.Clear(_doneHiding);
+            Array.Clear(_objects);
+            Array.Clear(_found);
+            Array.Clear(_synced);
+        }
+
+        private void ClearRoundLocked()
+        {
             Array.Clear(_doneHiding);
             Array.Clear(_objects);
             Array.Clear(_found);
             _winner = null;
             _endReason = null;
-            if (!keepSynced) Array.Clear(_synced);
+            _results = [];
         }
 
         private bool TryStartHidingLocked()
@@ -299,11 +418,8 @@ namespace WarButBetterBackend
             if (_Players.Count(p => p is not null) < MinPlayersToStart) return false;
             if (!AllPlayersLocked(_synced)) return false;
 
-            Array.Clear(_doneHiding);
-            Array.Clear(_objects);
-            Array.Clear(_found);
-            _winner = null;
-            _endReason = null;
+            ClearRoundLocked();
+            _roundNumber++;
             StartPhaseLocked(RoundPhase.Hiding, HidingTime);
             return true;
         }
@@ -377,6 +493,7 @@ namespace WarButBetterBackend
                 {
                     type = "round",
                     phase = _roundPhase.ToString().ToLowerInvariant(),
+                    roundNumber = _roundNumber,
                     remainingMs = (long)remaining,
                     durationMs = timed ? (long)_phaseDuration.TotalMilliseconds : 0,
                     synced = Enumerable.Range(0, MaxPlayers).Where(i => _Players[i] is not null && _synced[i]).ToArray(),
@@ -393,8 +510,18 @@ namespace WarButBetterBackend
                             players = Enumerable.Range(0, MaxPlayers).Where(i => _found[seeker, i]).ToArray(),
                         })
                         .ToArray(),
+                    atLobby = Enumerable.Range(0, MaxPlayers).Where(i => _Players[i] is not null && _atLobby[i]).ToArray(),
                     winner = _winner,
                     endReason = _endReason,
+                    results = _results.Select(r => new
+                    {
+                        player = r.Player,
+                        name = r.Name,
+                        found = r.Found,
+                        reward = r.Reward,
+                        winner = r.Winner,
+                        spectated = r.Spectated,
+                    }).ToArray(),
                     minPlayers = MinPlayersToStart,
                 };
             }
