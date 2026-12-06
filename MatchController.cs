@@ -20,8 +20,17 @@ namespace PocketChamelion
     public class MatchmakingController(ILogger<MatchmakingController> logger, ILogger<ClientSession> clientLogger) : ControllerBase
     {
 
-        private static readonly Dictionary<Guid, Match> _matches = [];
-        public Dictionary<Guid, Match> Matches => _matches;
+        /// <summary>Matches by join code (always stored normalized, see <see cref="MatchCode"/>).</summary>
+        private static readonly Dictionary<string, Match> _matches = [];
+        public Dictionary<string, Match> Matches => _matches;
+
+        /// <summary>Finds a match by a code as the player typed it.</summary>
+        private static Match? FindMatch(string? code)
+        {
+            string? key = MatchCode.Normalize(code);
+            if (key is null) return null;
+            lock (_matches) return _matches.GetValueOrDefault(key);
+        }
         private static readonly Queue<TaskCompletionSource<Match>> WaitingPlayers = [];
 
         [HttpOptions]
@@ -42,15 +51,12 @@ namespace PocketChamelion
         }
 
         [HttpGet("{matchID}/status")]
-        public IActionResult GetMatchStatus(Guid matchID)
+        public IActionResult GetMatchStatus(string matchID)
         {
-            Match? match;
-            lock (_matches)
+            Match? match = FindMatch(matchID);
+            if (match is null)
             {
-                if (!_matches.TryGetValue(matchID, out match))
-                {
-                    return NotFound();
-                }
+                return NotFound();
             }
 
             return Ok(new
@@ -130,11 +136,11 @@ namespace PocketChamelion
         private Match CreateMatchLocked()
         {
             int i = 0;
-            Guid matchID;
+            string matchID;
             do
             {
-                if (++i == 5) throw new InvalidOperationException("Could not generate new unique guid");
-                matchID = Guid.NewGuid();
+                if (++i == 50) throw new InvalidOperationException("Could not generate a new unique match code");
+                matchID = MatchCode.NewCode();
             } while (_matches.ContainsKey(matchID));
 
             var match = new Match(matchID);
@@ -143,16 +149,9 @@ namespace PocketChamelion
         }
 
         [HttpGet("{matchID}")]
-        public async Task<IActionResult> Connect(Guid matchID, [FromQuery] bool spectate)
+        public async Task<IActionResult> Connect(string matchID, [FromQuery] bool spectate)
         {
-            Match? match = null;
-            lock (_matches)
-            {
-                if (_matches.ContainsKey(matchID))
-                {
-                    match = _matches[matchID];
-                }
-            }
+            Match? match = FindMatch(matchID);
 
             if (match is null)
             {
@@ -231,6 +230,10 @@ namespace PocketChamelion
             return new EmptyResult();
         }
 
+        /// <summary>
+        /// Drops finished and abandoned matches so their codes can be reused.
+        /// Registered in Program.cs.
+        /// </summary>
         public sealed class MatchCleanupService(ILogger<MatchCleanupService> logger) : BackgroundService
         {
             private static readonly TimeSpan CleanupInterval = TimeSpan.FromMinutes(1);
@@ -249,7 +252,7 @@ namespace PocketChamelion
             private void CleanupMatches()
             {
                 var now = DateTimeOffset.UtcNow;
-                var toRemove = new List<Guid>();
+                var toRemove = new List<string>();
 
                 lock (_matches)
                 {
@@ -272,7 +275,7 @@ namespace PocketChamelion
                         }
                     }
 
-                    foreach (Guid id in toRemove)
+                    foreach (string id in toRemove)
                         _matches.Remove(id);
                 }
 

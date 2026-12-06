@@ -30,7 +30,8 @@ namespace WarButBetterBackend
         public MatchState State { get; private set; }
         public Task? Game { get; private set; }
         public DateTimeOffset CreatedAt { get; } = DateTimeOffset.UtcNow;
-        public Guid Id { get; private set;}
+        /// <summary>The match's join code (see <see cref="MatchCode"/>).</summary>
+        public string Id { get; private set; }
 
         /// <summary>When the match last had nobody connected (players or spectators). Null while occupied.</summary>
         public DateTimeOffset? EmptySince { get; private set; } = DateTimeOffset.UtcNow;
@@ -79,7 +80,7 @@ namespace WarButBetterBackend
             }
         }
 
-        public Match(Guid Id)
+        public Match(string Id)
         {
             this.Id = Id;
             State = MatchState.WaitingForPlayers;

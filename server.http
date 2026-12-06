@@ -11,7 +11,7 @@ POST {{server_HostAddress}}/match
 Authorization: Bearer {{token}}
 
 ### Match status (replace with an id from above)
-GET {{server_HostAddress}}/match/c08514c0-ef8d-40cc-97be-c909447b3e3d/status
+GET {{server_HostAddress}}/match/K7M2QX/status
 Accept: application/json
 Authorization: Bearer {{token}}
 
