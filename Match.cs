@@ -42,10 +42,11 @@ namespace WarButBetterBackend
 
         /// <summary>
         /// One shared AR object per player slot, in the local frame of the match's
-        /// ARCore cloud anchor (metres); yaw in radians about the anchor's Y axis.
+        /// ARCore cloud anchor: position in metres and orientation as a unit
+        /// quaternion (qx, qy, qz, qw), both relative to the anchor.
         /// </summary>
         private readonly SharedObject?[] _objects = new SharedObject?[MaxPlayers];
-        private sealed record SharedObject(double X, double Y, double Z, double Yaw);
+        private sealed record SharedObject(double X, double Y, double Z, double Qx, double Qy, double Qz, double Qw);
 
         /// <summary>Largest distance (metres) from the shared origin an object may be placed.</summary>
         public const double MaxObjectDistance = 50;
@@ -261,9 +262,19 @@ namespace WarButBetterBackend
                 return Task.CompletedTask;
             }
 
-            if (!TryGetFinite(root, "yaw", out double yaw))
+            // Orientation; missing or degenerate means no rotation.
+            TryGetFinite(root, "qx", out double qx);
+            TryGetFinite(root, "qy", out double qy);
+            TryGetFinite(root, "qz", out double qz);
+            if (!TryGetFinite(root, "qw", out double qw)) qw = 1;
+            double qLength = Math.Sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+            if (qLength < 1e-6)
             {
-                yaw = 0;
+                (qx, qy, qz, qw) = (0, 0, 0, 1);
+            }
+            else
+            {
+                (qx, qy, qz, qw) = (qx / qLength, qy / qLength, qz / qLength, qw / qLength);
             }
 
             if (Math.Abs(x) > MaxObjectDistance || Math.Abs(y) > MaxObjectDistance || Math.Abs(z) > MaxObjectDistance)
@@ -278,10 +289,10 @@ namespace WarButBetterBackend
                 if (index < 0) return Task.CompletedTask; // spectators can't place objects
                 if (_cloudAnchorId is null) return Task.CompletedTask; // nothing to be relative to yet
                 if (!CanPlaceObjectLocked(index)) return Task.CompletedTask;
-                _objects[index] = new SharedObject(x, y, z, yaw);
+                _objects[index] = new SharedObject(x, y, z, qx, qy, qz, qw);
             }
 
-            return SendToPlayer(client, new { type = "objectPlaced", player = index, x, y, z, yaw });
+            return SendToPlayer(client, new { type = "objectPlaced", player = index, x, y, z, qx, qy, qz, qw });
         }
 
         /// <summary>
@@ -322,7 +333,7 @@ namespace WarButBetterBackend
                     objects = _objects
                         .Select((o, index) => (o, index))
                         .Where(e => e.o is not null && (!onlyOwn || e.index == viewerIndex))
-                        .Select(e => new { player = e.index, x = e.o!.X, y = e.o.Y, z = e.o.Z, yaw = e.o.Yaw })
+                        .Select(e => new { player = e.index, x = e.o!.X, y = e.o.Y, z = e.o.Z, qx = e.o.Qx, qy = e.o.Qy, qz = e.o.Qz, qw = e.o.Qw })
                         .ToArray(),
                 };
             }
