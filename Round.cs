@@ -27,7 +27,7 @@ namespace WarButBetterBackend
     /// Server → client:
     ///   {"type":"round","phase","roundNumber","remainingMs","durationMs","synced":[...],
     ///    "doneHiding":[...],"spectating":[...],"atLobby":[...],"found":[{"seeker","players":[...]}],
-    ///    "winner","endReason","results":[{"player","name","found","reward","winner","spectated"}],
+    ///    "winner","endReason","results":[{"player","name","color","found","reward","winner","spectated"}],
     ///    "minPlayers"}
     ///   {"type":"gameStarted","roundNumber"}  everyone should open the AR screen
     ///   {"type":"playerFound","seeker","player"}
@@ -78,7 +78,7 @@ namespace WarButBetterBackend
         /// <summary>The last finished round's leaderboard, best first, until the next game starts.</summary>
         private RoundResult[] _results = [];
 
-        private sealed record RoundResult(int Player, string Name, int Found, int Reward, bool Winner, bool Spectated);
+        private sealed record RoundResult(int Player, string Name, string Color, int Found, int Reward, bool Winner, bool Spectated);
         private DateTimeOffset _phaseEndsAt;
         private TimeSpan _phaseDuration;
 
@@ -250,7 +250,7 @@ namespace WarButBetterBackend
                 int found = Enumerable.Range(0, MaxPlayers).Count(i => _found[player, i]);
                 bool won = winner == player;
                 int reward = found * RewardPerFind + (won ? WinnerBonus : 0);
-                results.Add(new RoundResult(player, _playerNames[player] ?? $"Player {player + 1}", found, reward, won, spectated));
+                results.Add(new RoundResult(player, _playerNames[player] ?? $"Player {player + 1}", NameColorLocked(player), found, reward, won, spectated));
             }
             return results
                 .OrderByDescending(r => r.Winner)
@@ -517,6 +517,7 @@ namespace WarButBetterBackend
                     {
                         player = r.Player,
                         name = r.Name,
+                        color = r.Color,
                         found = r.Found,
                         reward = r.Reward,
                         winner = r.Winner,

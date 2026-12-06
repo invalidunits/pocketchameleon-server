@@ -25,6 +25,13 @@ namespace WarButBetterBackend
         /// <summary>Longest player name accepted. Keep in sync with Constants.maxPlayerNameLength.</summary>
         public const int MaxNameLength = 24;
 
+        /// <summary>Longest match name accepted. Keep in sync with Constants.maxServerNameLength in the app.</summary>
+        public const int MaxMatchNameLength = 24;
+
+        /// <summary>Name colours a player may pick (bought in the app's shop). Keep in sync with NameColors in the app.</summary>
+        public static readonly IReadOnlySet<string> AllowedNameColors =
+            new HashSet<string>(StringComparer.Ordinal) { "Default", "Red", "Blue", "Yellow", "Orange", "Green", "Purple" };
+
         public volatile int Turn = 0;
         /// <summary>RunningGame while a round is hiding or searching (see Round.cs).</summary>
         public MatchState State { get; private set; }
@@ -33,11 +40,15 @@ namespace WarButBetterBackend
         /// <summary>The match's join code (see <see cref="MatchCode"/>).</summary>
         public string Id { get; private set; }
 
+        /// <summary>Display name chosen by whoever created the match; "Match CODE" if none.</summary>
+        public string Name { get; }
+
         /// <summary>When the match last had nobody connected (players or spectators). Null while occupied.</summary>
         public DateTimeOffset? EmptySince { get; private set; } = DateTimeOffset.UtcNow;
 
         public ClientSession?[] _Players = new ClientSession?[MaxPlayers];
         private readonly string?[] _playerNames = new string?[MaxPlayers];
+        private readonly string?[] _nameColors = new string?[MaxPlayers];
         private readonly List<ClientSession> _spectators = [];
 
         /// <summary>
@@ -81,9 +92,10 @@ namespace WarButBetterBackend
             }
         }
 
-        public Match(string Id)
+        public Match(string Id, string? name = null)
         {
             this.Id = Id;
+            Name = CleanMatchName(name) ?? $"Match {Id}";
             State = MatchState.WaitingForPlayers;
             cancellationSource = new CancellationTokenSource();
         }
@@ -117,6 +129,7 @@ namespace WarButBetterBackend
 
                     _Players[index] = clientSession;
                     _playerNames[index] = $"Player {index + 1}";
+                    _nameColors[index] = "Default";
                     playerIndex = index;
                     OnPlayerJoinedLocked(index);
                 }
@@ -163,6 +176,13 @@ namespace WarButBetterBackend
                     if (root.TryGetProperty("name", out JsonElement nameElement) && nameElement.ValueKind == JsonValueKind.String)
                     {
                         await SetPlayerName(client, nameElement.GetString());
+                    }
+                    break;
+
+                case "setNameColor":
+                    if (root.TryGetProperty("color", out JsonElement colorElement) && colorElement.ValueKind == JsonValueKind.String)
+                    {
+                        await SetNameColor(client, colorElement.GetString());
                     }
                     break;
 
@@ -250,6 +270,36 @@ namespace WarButBetterBackend
 
             return BroadcastLobby();
         }
+
+        private Task SetNameColor(ClientSession client, string? color)
+        {
+            if (color is null || !AllowedNameColors.Contains(color))
+            {
+                return Task.CompletedTask;
+            }
+
+            lock (this)
+            {
+                int index = Array.IndexOf(_Players, client);
+                if (index < 0 || _nameColors[index] == color) return Task.CompletedTask;
+                _nameColors[index] = color;
+            }
+
+            return BroadcastLobby();
+        }
+
+        /// <summary>Trims a requested match name; null if it's empty.</summary>
+        public static string? CleanMatchName(string? name)
+        {
+            name = name?.Trim();
+            if (string.IsNullOrEmpty(name)) return null;
+            name = new string(name.Where(c => !char.IsControl(c)).ToArray());
+            if (name.Length > MaxMatchNameLength) name = name[..MaxMatchNameLength].TrimEnd();
+            return name.Length == 0 ? null : name;
+        }
+
+        /// <summary>Colour of a player's name, "Default" if unset. Call under the lock.</summary>
+        private string NameColorLocked(int index) => _nameColors[index] ?? "Default";
 
         private static bool TryGetFinite(JsonElement root, string name, out double value)
         {
@@ -362,6 +412,7 @@ namespace WarButBetterBackend
                 {
                     _Players[playerIndex] = null;
                     _playerNames[playerIndex] = null;
+                    _nameColors[playerIndex] = null;
                     removedPlayer = playerIndex;
                     if (_objects[playerIndex] is not null)
                     {
@@ -402,7 +453,7 @@ namespace WarButBetterBackend
                 return _Players
                     .Select((player, index) => (player, index))
                     .Where(x => x.player is not null)
-                    .Select(x => (object)new { index = x.index, name = _playerNames[x.index] })
+                    .Select(x => (object)new { index = x.index, name = _playerNames[x.index], color = NameColorLocked(x.index) })
                     .ToArray();
             }
         }
@@ -415,6 +466,7 @@ namespace WarButBetterBackend
                 {
                     type = "lobby",
                     matchId = Id,
+                    name = Name,
                     state = State.ToString(),
                     connectedPlayers = _Players.Count(p => p is not null),
                     spectators = _spectators.Count,

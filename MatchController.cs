@@ -40,11 +40,11 @@ namespace PocketChamelion
         }
 
         [HttpPost]
-        public IActionResult CreateMatch()
+        public IActionResult CreateMatch([FromQuery] string? name = null)
         {
             lock (_matches)
             {
-                Match match = CreateMatchLocked();
+                Match match = CreateMatchLocked(name);
                 logger.LogInformation("Created match {MatchId} at {CreatedAt} via HTTP POST.", match.Id, match.CreatedAt);
                 return Ok(match.Id);
             }
@@ -62,6 +62,7 @@ namespace PocketChamelion
             return Ok(new
             {
                 id = match.Id,
+                name = match.Name,
                 state = match.State,
                 connectedPlayers = match.ConnectedPlayerCount,
                 spectators = match.SpectatorCount,
@@ -133,7 +134,7 @@ namespace PocketChamelion
             }
         }
 
-        private Match CreateMatchLocked()
+        private Match CreateMatchLocked(string? name = null)
         {
             int i = 0;
             string matchID;
@@ -143,7 +144,7 @@ namespace PocketChamelion
                 matchID = MatchCode.NewCode();
             } while (_matches.ContainsKey(matchID));
 
-            var match = new Match(matchID);
+            var match = new Match(matchID, name);
             _matches.Add(matchID, match);
             return match;
         }
