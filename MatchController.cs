@@ -46,7 +46,9 @@ namespace PocketChamelion
             {
                 Match match = CreateMatchLocked(name);
                 logger.LogInformation("Created match {MatchId} at {CreatedAt} via HTTP POST.", match.Id, match.CreatedAt);
-                return Ok(match.Id);
+                // JsonResult so the code is sent as a JSON string ("K7M2QX"); Ok(string)
+                // would go out as bare text/plain, which the app can't JSON-decode.
+                return new JsonResult(match.Id);
             }
         }
 
